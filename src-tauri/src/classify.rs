@@ -113,7 +113,7 @@ mod tests {
         let office = classify("airplay", Some("AudioAccessory6,1"), "Office");
         assert_eq!(office.role, "audio");
         assert_eq!(office.kind, "HomePod");
-        let tv = classify("airplay", Some("AppleTV11,1"), "BedroomTV");
+        let tv = classify("airplay", Some("AppleTV11,1"), "ExampleTV");
         assert_eq!(tv.role, "display");
         assert_eq!(tv.kind, "Apple TV");
     }
@@ -146,8 +146,8 @@ mod tests {
         ));
         assert!(!super::is_computer(
             Some("AppleTV11,1"),
-            "BedroomTV",
-            "BedroomTV.local"
+            "ExampleTV",
+            "ExampleTV.local"
         ));
     }
 }
