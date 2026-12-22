@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -119,25 +120,16 @@ pub fn find_helper() -> Result<PathBuf, String> {
         }
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("doubletake.exe"));
-            for ancestor in dir.ancestors() {
-                candidates.push(ancestor.join("tools").join("doubletake").join("doubletake.exe"));
-            }
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            candidates.push(ancestor.join("tools").join("doubletake").join("doubletake.exe"));
-        }
-    }
-    if let Some(path) = env::var_os("PATH") {
-        for dir in env::split_paths(&path) {
-            candidates.push(dir.join("doubletake.exe"));
-        }
-    }
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    // The repository copy is only for development builds.
+    let dev_root = if cfg!(debug_assertions) {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent()
+    } else {
+        None
+    };
+    let candidates = helper_candidates(exe_dir.as_deref(), dev_root, env::var_os("PATH").as_deref());
 
     candidates
         .into_iter()
@@ -145,6 +137,26 @@ pub fn find_helper() -> Result<PathBuf, String> {
         .ok_or_else(|| {
             "Screen mirroring needs doubletake.exe. Put it in tools/doubletake or set NESTCAST_DOUBLETAKE.".into()
         })
+}
+
+/// Places the helper may be started from. Parent folders are never searched: any user can create
+/// `C:\\tools`, so a planted `doubletake.exe` there would otherwise run.
+fn helper_candidates(exe_dir: Option<&Path>, dev_root: Option<&Path>, path: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("doubletake.exe"));
+    }
+    for root in [exe_dir, dev_root].into_iter().flatten() {
+        candidates.push(root.join("tools").join("doubletake").join("doubletake.exe"));
+    }
+    if let Some(path) = path {
+        candidates.extend(
+            env::split_paths(path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("doubletake.exe")),
+        );
+    }
+    candidates
 }
 
 pub fn asks_for_pin(output: &str) -> bool {
@@ -225,7 +237,23 @@ fn hide_window(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{asks_for_pin, mirror_target};
+    use super::{asks_for_pin, helper_candidates, mirror_target};
+    use std::env;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn looks_for_the_helper_only_in_known_folders() {
+        let base = env::temp_dir();
+        let exe_dir = base.join("apps").join("NestCast");
+        let on_path = base.join("bin");
+        let path = env::join_paths([on_path.as_path(), Path::new("relative")]).unwrap();
+        let expected: Vec<PathBuf> = vec![
+            exe_dir.join("doubletake.exe"),
+            exe_dir.join("tools").join("doubletake").join("doubletake.exe"),
+            on_path.join("doubletake.exe"),
+        ];
+        assert_eq!(helper_candidates(Some(&exe_dir), None, Some(&path)), expected);
+    }
 
     #[test]
     fn detects_pin_prompts() {
@@ -233,7 +261,7 @@ mod tests {
         assert!(asks_for_pin(
             "Enter the receiver's configured password or pairing PIN: "
         ));
-        assert!(!asks_for_pin("streaming video to BedroomTV"));
+        assert!(!asks_for_pin("streaming video to ExampleTV"));
     }
 
     #[test]

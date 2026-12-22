@@ -433,7 +433,7 @@ mod tests {
         assert!(validate_start(Some(&device("airplay", true))).is_ok());
         let mut tv = device("airplay", true);
         tv.model = Some("AppleTV11,1".into());
-        tv.name = "BedroomTV".into();
+        tv.name = "ExampleTV".into();
         tv.role = "display".into();
         tv.kind = "Apple TV".into();
         assert!(validate_start(Some(&tv)).is_ok());
