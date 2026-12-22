@@ -24,6 +24,10 @@ lerna-debug.log*
 tracking.md
 handoff1.md
 
+# Downloaded AirPlay mirror helper
+tools/doubletake/*.exe
+tools/doubletake/*.zip
+
 # Editor and OS files
 .vscode/*
 !.vscode/extensions.json

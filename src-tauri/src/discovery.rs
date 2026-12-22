@@ -27,6 +27,17 @@ pub struct CastDevice {
     pub online: bool,
     pub last_seen_ms: u64,
     pub protocol: String,
+    pub role: String,
+    pub kind: String,
+}
+
+impl CastDevice {
+    pub fn with_profile(mut self) -> Self {
+        let profile = crate::classify::classify(&self.protocol, self.model.as_deref(), &self.name);
+        self.role = profile.role.into();
+        self.kind = profile.kind.into();
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +95,10 @@ impl Discovery {
         {
             let mut map = self.devices.lock().unwrap_or_else(|err| err.into_inner());
             for device in found {
+                if device_is_computer(&device) {
+                    map.remove(&device.fullname);
+                    continue;
+                }
                 map.insert(device.fullname.clone(), device);
             }
         }
@@ -211,7 +226,11 @@ fn spawn_listener(
                         let fullname = resolved.get_fullname().to_string();
                         let previous = map.get(&fullname).cloned();
                         let device = device_from_resolved(&resolved, previous.as_ref());
-                        map.insert(fullname, device);
+                        if device_is_computer(&device) {
+                            map.remove(&fullname);
+                        } else {
+                            map.insert(fullname, device);
+                        }
                         true
                     }
                     ServiceEvent::ServiceRemoved(_service_type, fullname) => {
@@ -270,6 +289,9 @@ fn snapshot(devices: &Mutex<HashMap<String, CastDevice>>) -> Vec<CastDevice> {
     let map = devices.lock().unwrap_or_else(|err| err.into_inner());
     let mut by_id: HashMap<String, CastDevice> = HashMap::new();
     for device in map.values() {
+        if device_is_computer(device) {
+            continue;
+        }
         by_id
             .entry(device.id.clone())
             .and_modify(|existing| {
@@ -405,7 +427,14 @@ fn device_from_resolved(
         online: true,
         last_seen_ms: now_ms(),
         protocol: protocol.into(),
+        role: String::new(),
+        kind: String::new(),
     }
+    .with_profile()
+}
+
+fn device_is_computer(device: &CastDevice) -> bool {
+    crate::classify::is_computer(device.model.as_deref(), &device.name, &device.host)
 }
 
 pub fn now_ms() -> u64 {
@@ -435,6 +464,8 @@ mod tests {
             online,
             last_seen_ms: seen,
             protocol: "cast".into(),
+            role: "audio".into(),
+            kind: "Cast speaker".into(),
         }
     }
 

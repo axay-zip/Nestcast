@@ -49,6 +49,9 @@ pub fn scan() -> Vec<CastDevice> {
         };
         for service in SERVICES {
             if let Some(device) = device_from_packet(&buf[..len], service, host) {
+                if crate::classify::is_computer(device.model.as_deref(), &device.name, &device.host) {
+                    continue;
+                }
                 found.insert(device.fullname.clone(), device);
             }
         }
@@ -162,18 +165,23 @@ fn device_from_packet(packet: &[u8], service: &str, host: Ipv4Addr) -> Option<Ca
         .or_else(|| props.get("am").cloned())
         .filter(|value| !value.is_empty());
 
-    Some(CastDevice {
-        id: format!("{protocol}:{stable}"),
-        fullname: instance,
-        name,
-        model,
-        host: srv_host.trim_end_matches('.').to_string(),
-        ip: host.to_string(),
-        port,
-        online: true,
-        last_seen_ms: crate::discovery::now_ms(),
-        protocol: protocol.into(),
-    })
+    Some(
+        CastDevice {
+            id: format!("{protocol}:{stable}"),
+            fullname: instance,
+            name,
+            model,
+            host: srv_host.trim_end_matches('.').to_string(),
+            ip: host.to_string(),
+            port,
+            online: true,
+            last_seen_ms: crate::discovery::now_ms(),
+            protocol: protocol.into(),
+            role: String::new(),
+            kind: String::new(),
+        }
+        .with_profile(),
+    )
 }
 
 #[derive(Debug)]

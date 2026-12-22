@@ -1,9 +1,18 @@
+mod airplay;
+mod capture;
+mod classify;
+mod companion;
+mod credentials;
 mod discovery;
+mod local_audio;
+mod mirror;
 mod settings;
+mod stream;
 mod unicast;
 
 use discovery::{CastDevice, Discovery, DiscoveryStatus};
 use settings::Settings;
+use stream::{Playback, PlaybackStatus};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
@@ -35,8 +44,40 @@ fn get_settings(app: tauri::AppHandle) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
-    settings::save(&app, settings)
+fn save_settings(
+    app: tauri::AppHandle,
+    playback: tauri::State<'_, Playback>,
+    settings: Settings,
+) -> Result<(), String> {
+    settings::save(&app, settings)?;
+    playback.apply_local_playback(&app)
+}
+
+#[tauri::command]
+fn start_playback(
+    app: tauri::AppHandle,
+    playback: tauri::State<'_, Playback>,
+    device_id: String,
+) -> Result<PlaybackStatus, String> {
+    playback.start(&app, &device_id)
+}
+
+#[tauri::command]
+fn stop_playback(app: tauri::AppHandle, playback: tauri::State<'_, Playback>) -> PlaybackStatus {
+    playback.stop_playback(&app)
+}
+
+#[tauri::command]
+fn submit_airplay_pin(
+    playback: tauri::State<'_, Playback>,
+    pin: String,
+) -> Result<(), String> {
+    playback.submit_pin(pin)
+}
+
+#[tauri::command]
+fn playback_status(playback: tauri::State<'_, Playback>) -> PlaybackStatus {
+    playback.status()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -54,10 +95,15 @@ pub fn run() {
             discovery_status,
             refresh_discovery,
             get_settings,
-            save_settings
+            save_settings,
+            start_playback,
+            stop_playback,
+            submit_airplay_pin,
+            playback_status
         ])
         .setup(|app| {
             discovery::start(app.handle());
+            app.manage(Playback::new());
             setup_tray(app.handle())?;
 
             if let Some(window) = app.get_webview_window("main") {
@@ -85,13 +131,18 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running NestCast");
+        .build(tauri::generate_context!())
+        .expect("error while running NestCast")
+        .run(|_app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                crate::local_audio::restore();
+            }
+        });
 }
 
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    let start = MenuItem::with_id(app, "start", "Streaming coming soon", false, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "stop", "Stop streaming", false, None::<&str>)?;
+    let start = MenuItem::with_id(app, "start", "Start streaming", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "stop", "Stop streaming", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open NestCast", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
@@ -110,7 +161,10 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let _ = app.emit("tray-action", "stop");
             }
             "open" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                crate::local_audio::restore();
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
