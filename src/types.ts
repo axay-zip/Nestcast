@@ -13,6 +13,8 @@ export type CastDevice = {
   online: boolean;
   lastSeenMs: number;
   protocol: "cast" | "airplay";
+  role: "audio" | "display";
+  kind: string;
 };
 
 export type DiscoveryStatus = {
@@ -21,12 +23,29 @@ export type DiscoveryStatus = {
   serviceType: string;
 };
 
+export type PlaybackStatus = {
+  state: "idle" | "pairing" | "streaming" | "error";
+  deviceId: string | null;
+  error: string | null;
+  needsPin: boolean;
+};
+
+export const idlePlayback: PlaybackStatus = {
+  state: "idle",
+  deviceId: null,
+  error: null,
+  needsPin: false,
+};
+
+export type LocalPlayback = "both" | "speaker";
+
 export type AppSettings = {
   theme: ThemePreference;
   startWithWindows: boolean;
   startMinimized: boolean;
   audioQuality: AudioQuality;
   defaultDeviceId: string | null;
+  localPlayback: LocalPlayback;
 };
 
 export const defaultSettings: AppSettings = {
@@ -35,4 +54,5 @@ export const defaultSettings: AppSettings = {
   startMinimized: false,
   audioQuality: "standard",
   defaultDeviceId: null,
+  localPlayback: "both",
 };

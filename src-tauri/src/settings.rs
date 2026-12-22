@@ -11,6 +11,12 @@ pub struct Settings {
     pub start_minimized: bool,
     pub audio_quality: String,
     pub default_device_id: Option<String>,
+    #[serde(default = "default_local_playback")]
+    pub local_playback: String,
+}
+
+fn default_local_playback() -> String {
+    "both".into()
 }
 
 impl Default for Settings {
@@ -21,6 +27,7 @@ impl Default for Settings {
             start_minimized: false,
             audio_quality: "standard".into(),
             default_device_id: None,
+            local_playback: default_local_playback(),
         }
     }
 }
@@ -47,12 +54,14 @@ pub fn save(app: &AppHandle, settings: Settings) -> Result<(), String> {
     fs::write(path, raw).map_err(|err| err.to_string())
 }
 
-fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
+pub fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
         .app_config_dir()
-        .map_err(|err| err.to_string())?
-        .join("settings.json"))
+        .map_err(|err| err.to_string())
+}
+
+fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(config_dir(app)?.join("settings.json"))
 }
 
 pub fn normalize(mut settings: Settings) -> Settings {
@@ -61,6 +70,9 @@ pub fn normalize(mut settings: Settings) -> Settings {
     }
     if !matches!(settings.audio_quality.as_str(), "standard" | "high") {
         settings.audio_quality = "standard".into();
+    }
+    if !matches!(settings.local_playback.as_str(), "both" | "speaker") {
+        settings.local_playback = default_local_playback();
     }
     if settings
         .default_device_id
@@ -87,5 +99,15 @@ mod tests {
         assert_eq!(settings.theme, "system");
         assert_eq!(settings.audio_quality, "standard");
         assert_eq!(settings.default_device_id, None);
+        assert_eq!(settings.local_playback, "both");
+    }
+
+    #[test]
+    fn unknown_local_playback_falls_back() {
+        let settings = normalize(Settings {
+            local_playback: "headphones".into(),
+            ..Settings::default()
+        });
+        assert_eq!(settings.local_playback, "both");
     }
 }

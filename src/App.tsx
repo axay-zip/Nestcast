@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
@@ -9,8 +9,11 @@ import {
   type AudioQuality,
   type CastDevice,
   type DiscoveryStatus,
+  type LocalPlayback,
   type Page,
+  type PlaybackStatus,
   type ThemePreference,
+  idlePlayback,
 } from "./types";
 
 const emptyDiscovery: DiscoveryStatus = {
@@ -28,6 +31,10 @@ export default function App() {
   const [discovery, setDiscovery] = useState<DiscoveryStatus>(emptyDiscovery);
   const [notice, setNotice] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [playback, setPlayback] = useState<PlaybackStatus>(idlePlayback);
+  const [pin, setPin] = useState("");
+  const defaultDeviceId = useRef(settings.defaultDeviceId);
+  defaultDeviceId.current = settings.defaultDeviceId;
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setPersistSettings(true);
@@ -118,6 +125,7 @@ export default function App() {
     let unlistenDevices: (() => void) | undefined;
     let unlistenTray: (() => void) | undefined;
     let unlistenStatus: (() => void) | undefined;
+    let unlistenPlayback: (() => void) | undefined;
     let timer = 0;
 
     void (async () => {
@@ -127,15 +135,27 @@ export default function App() {
         setDiscovery((current) => ({ ...current, running: true, error: null }));
       });
       unlistenStatus = await listen<DiscoveryStatus>("discovery-status", (event) => setDiscovery(event.payload));
+      unlistenPlayback = await listen<PlaybackStatus>("playback-status", (event) => {
+        setPlayback(event.payload);
+        if (event.payload.state === "error" && event.payload.error) {
+          setNotice(event.payload.error);
+        }
+        if (!event.payload.needsPin) setPin("");
+      });
       unlistenTray = await listen<string>("tray-action", (event) => {
         if (event.payload === "start") {
           setPage("speakers");
-          setNotice("Streaming is coming soon. Choose a speaker to set your default.");
+          void startPlayback(defaultDeviceId.current);
         }
         if (event.payload === "stop") {
-          setNotice("Streaming is already idle.");
+          void stopPlayback();
         }
       });
+      try {
+        setPlayback(await invoke<PlaybackStatus>("playback_status"));
+      } catch (error) {
+        console.error(error);
+      }
       await refreshDevices(true);
       timer = window.setInterval(() => {
         void refreshDevices(false);
@@ -146,6 +166,7 @@ export default function App() {
       unlistenDevices?.();
       unlistenTray?.();
       unlistenStatus?.();
+      unlistenPlayback?.();
       window.clearInterval(timer);
     };
   }, [refreshDevices]);
@@ -162,6 +183,42 @@ export default function App() {
     }
   }
 
+  async function startPlayback(deviceId?: string | null) {
+    if (!isTauri()) {
+      setNotice("Playback runs in the NestCast desktop window.");
+      return;
+    }
+    const target = deviceId ?? settings.defaultDeviceId;
+    if (!target) {
+      setNotice("Choose a speaker first.");
+      return;
+    }
+    try {
+      setPlayback(await invoke<PlaybackStatus>("start_playback", { deviceId: target }));
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function stopPlayback() {
+    if (!isTauri()) return;
+    try {
+      setPlayback(await invoke<PlaybackStatus>("stop_playback"));
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function submitPin() {
+    if (!isTauri()) return;
+    try {
+      await invoke("submit_airplay_pin", { pin });
+      setPin("");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   const onlineCount = devices.filter((device) => device.online).length;
 
   return (
@@ -170,19 +227,21 @@ export default function App() {
         <button type="button" className="mark" aria-label="NestCast" onClick={() => setPage("speakers")}>
           <CastMark />
         </button>
-        <div className="brand-copy"><strong>NestCast</strong><span>Audio, around you</span></div>
+        <div className="brand-copy"><strong>NestCast</strong><span>Play around the house</span></div>
         <nav className="nav" aria-label="Primary">
           <button
             type="button"
             className={page === "speakers" ? "nav-btn is-active" : "nav-btn"}
+            aria-label="Devices"
             onClick={() => setPage("speakers")}
           >
             <SpeakerIcon />
-          <span>Speakers</span>
+          <span>Devices</span>
           </button>
           <button
             type="button"
             className={page === "settings" ? "nav-btn is-active" : "nav-btn"}
+            aria-label="Settings"
             onClick={() => setPage("settings")}
           >
             <GearIcon />
@@ -191,7 +250,7 @@ export default function App() {
         </nav>
         <div className="rail-foot">
           <span className={onlineCount > 0 ? "live-dot is-on" : "live-dot"} />
-          <span className="rail-status">{onlineCount ? `${onlineCount} online` : "No speakers"}</span>
+          <span className="rail-status">{onlineCount ? `${onlineCount} online` : "No devices"}</span>
         </div>
       </aside>
 
@@ -212,14 +271,18 @@ export default function App() {
             refreshing={refreshing}
             defaultDeviceId={settings.defaultDeviceId}
             onRefresh={() => void refreshDevices(true)}
+            localPlayback={settings.localPlayback}
+            playback={playback}
+            pin={pin}
+            onPin={setPin}
+            onSubmitPin={() => void submitPin()}
+            onPlay={(id) => void startPlayback(id)}
+            onStop={() => void stopPlayback()}
+            onLocalPlayback={(localPlayback) => updateSettings({ localPlayback })}
             onSelectDefault={(id) => {
               updateSettings({ defaultDeviceId: id });
               const chosen = devices.find((device) => device.id === id);
-              setNotice(
-                chosen
-                  ? `${chosen.name} is selected. Playback is not connected yet, so NestCast cannot send audio to it.`
-                  : "Speaker selected. Playback is not connected yet.",
-              );
+              setNotice(chosen ? `${chosen.name} is selected.` : "Device selected.");
             }}
           />
         ) : (
@@ -231,7 +294,38 @@ export default function App() {
             onMinimized={(startMinimized) => updateSettings({ startMinimized })}
             onStartup={(enabled) => void setStartWithWindows(enabled)}
             onDefaultDevice={(defaultDeviceId) => updateSettings({ defaultDeviceId })}
+            onLocalPlayback={(localPlayback) => updateSettings({ localPlayback })}
           />
+        )}
+        {playback.needsPin && (
+          <div className="pin-overlay" role="dialog" aria-labelledby="pin-title">
+            <form
+              className="pin-card"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submitPin();
+              }}
+            >
+              <p className="eyebrow">AirPlay pairing</p>
+              <h2 id="pin-title">Enter the PIN on the TV</h2>
+              <p className="sub">The PIN is used once and is not saved.</p>
+              <input
+                value={pin}
+                onChange={(event) => setPin(event.target.value.replace(/\D/g, "").slice(0, 8))}
+                inputMode="numeric"
+                autoFocus
+                aria-label="AirPlay PIN"
+              />
+              <div className="pin-actions">
+                <button type="button" className="ghost" onClick={() => void stopPlayback()}>
+                  Cancel
+                </button>
+                <button type="submit" className="chip-btn" disabled={pin.length < 4}>
+                  Pair
+                </button>
+              </div>
+            </form>
+          </div>
         )}
       </main>
     </div>
@@ -243,27 +337,44 @@ function SpeakersView({
   discovery,
   refreshing,
   defaultDeviceId,
+  localPlayback,
+  playback,
   onRefresh,
   onSelectDefault,
+  onPlay,
+  onStop,
+  onLocalPlayback,
 }: {
   devices: CastDevice[];
   discovery: DiscoveryStatus;
   refreshing: boolean;
   defaultDeviceId: string | null;
+  localPlayback: LocalPlayback;
+  playback: PlaybackStatus;
+  pin: string;
+  onPin: (value: string) => void;
+  onSubmitPin: () => void;
   onRefresh: () => void;
   onSelectDefault: (id: string) => void;
+  onPlay: (id: string) => void;
+  onStop: () => void;
+  onLocalPlayback: (value: LocalPlayback) => void;
 }) {
   const saved = devices.find((device) => matchesSavedDevice(device.id, defaultDeviceId)) ?? null;
   const featured = saved ?? devices.find((device) => device.online) ?? null;
   const online = devices.filter((device) => device.online).length;
   const offline = devices.length - online;
+  const busy = playback.state === "pairing" || playback.state === "streaming";
+  const audioTarget = featured ? isAudioDevice(featured) : false;
+  const canPlay = Boolean(featured?.online && featured.protocol === "airplay" && !busy);
+  const showLocalPlayback = Boolean(featured?.online && featured.protocol === "airplay");
 
   return (
     <section className="page">
       <header className="page-head">
         <div>
           <p className="eyebrow">Local network</p>
-          <h1>Speakers</h1>
+          <h1>Devices</h1>
           <p className="sub">
             {discovery.error
               ? discovery.error
@@ -287,41 +398,76 @@ function SpeakersView({
 
       <div className="stage">
         <div className="stage-copy">
-          <p className="eyebrow">{saved && !saved.online ? "Saved speaker offline" : featured ? "Speaker selected" : "Searching"}</p>
-          <h2>{featured ? featured.name : "No speaker selected"}</h2>
+          <p className="eyebrow">{saved && !saved.online ? "Saved device offline" : featured ? featured.kind : "Searching"}</p>
+          <h2>{featured ? featured.name : "No device selected"}</h2>
           <p className="sub">
             {featured
-              ? `${protocolLabel(featured.protocol)} · ${featured.model ?? protocolLabel(featured.protocol)} · ${featured.ip || "address pending"}`
-              : "Google Cast and AirPlay speakers show up here when they are on the same Wi-Fi."}
+              ? `${protocolLabel(featured.protocol)} · ${featured.model ?? featured.kind} · ${featured.ip || "address pending"}`
+              : "Speakers and TVs on the same Wi-Fi show up here."}
           </p>
-          <div className="stream-note"><span className="status-dot" /> {featured ? `${featured.name} is selected. Playback is not connected yet.` : "Choose a speaker. Playback is not connected yet."}</div>
+          {featured && <p className="suggestion">{deviceSuggestion(featured)}</p>}
+          <div className="stream-note"><span className={busy ? "status-dot is-live" : "status-dot"} /> {playbackLabel(playback, featured, localPlayback)}</div>
+          {showLocalPlayback && (
+            <div className="local-playback">
+              <span>Hear audio on</span>
+              <LocalPlaybackPicker value={localPlayback} onChange={onLocalPlayback} />
+            </div>
+          )}
         </div>
         <div className="transport-wrap">
-          <button type="button" className="transport" disabled aria-label="Streaming coming soon">
-            <PlayIcon />
+          <button
+            type="button"
+            className={busy ? "transport is-ready is-stop" : canPlay ? "transport is-ready" : "transport"}
+            disabled={!busy && !canPlay}
+            aria-label={
+              busy
+                ? "Stop streaming"
+                : canPlay
+                  ? "Start streaming"
+                  : featured && featured.protocol !== "airplay"
+                    ? "Cast playback unavailable"
+                    : "Playback unavailable"
+            }
+            onClick={() => {
+              if (busy) onStop();
+              else if (featured && canPlay) onPlay(featured.id);
+            }}
+          >
+            {busy ? <StopIcon /> : <PlayIcon />}
           </button>
-          <span>Coming soon</span>
+          <span>
+            {busy
+              ? playback.state === "pairing"
+                ? "Pairing"
+                : "Stop"
+              : canPlay
+                ? audioTarget
+                  ? "Play"
+                  : "Mirror"
+                : "Unavailable"}
+          </span>
         </div>
       </div>
 
       <div className="section-label">
-          <span>Available speakers <b>{online}</b></span>
+          <span>Available devices <b>{online}</b></span>
           <span>CAST AND AIRPLAY</span>
       </div>
 
       {devices.length === 0 ? (
         <div className="empty">
           <SpeakerIcon />
-          <h2>Waiting for a speaker</h2>
+          <h2>Waiting for a device</h2>
           <p className={discovery.error ? "error" : undefined}>
             {discovery.error ??
-              "Keep the computer and the speaker on the same network. NestCast looks for Google Cast and AirPlay devices with mDNS."}
+              "Keep the computer, speakers, and TVs on the same network. NestCast looks for Google Cast and AirPlay devices with mDNS."}
           </p>
         </div>
       ) : (
         <div className="device-list">
             {devices.map((device) => {
             const isDefault = matchesSavedDevice(device.id, defaultDeviceId);
+            const display = device.role === "display";
             return (
               <button
                 key={device.id}
@@ -335,24 +481,27 @@ function SpeakersView({
                 disabled={!device.online}
               >
                 <span className="device-icon" style={{ background: deviceHue(device.name) }}>
-                  <SpeakerIcon />
+                  {display ? <TvIcon /> : <SpeakerIcon />}
                 </span>
                 <span>
                   <strong>{device.name}</strong>
                   <em>
-                    {protocolLabel(device.protocol)}
+                    {device.kind}
                     {" · "}
-                    {device.model ?? protocolLabel(device.protocol)}
+                    {protocolLabel(device.protocol)}
                     {" · "}
                     {device.ip || "No address"}
                     {device.online ? "" : ` · ${formatLastSeen(device.lastSeenMs)}`}
                   </em>
+                  <em className="device-hint">{deviceSuggestion(device)}</em>
                 </span>
                 <span className="device-side">
                   <span className={device.online ? "pill" : "pill is-off"}>
                     {device.online ? "Online" : "Offline"}
                   </span>
-                  <span className="pill is-protocol">{protocolLabel(device.protocol)}</span>
+                  <span className={display ? "pill is-display" : "pill is-protocol"}>
+                    {display ? "Video" : "Audio"}
+                  </span>
                   {isDefault && <span className="pill is-accent">Default</span>}
                 </span>
               </button>
@@ -372,6 +521,7 @@ function SettingsView({
   onMinimized,
   onStartup,
   onDefaultDevice,
+  onLocalPlayback,
 }: {
   settings: AppSettings;
   devices: CastDevice[];
@@ -380,6 +530,7 @@ function SettingsView({
   onMinimized: (enabled: boolean) => void;
   onStartup: (enabled: boolean) => void;
   onDefaultDevice: (id: string | null) => void;
+  onLocalPlayback: (value: LocalPlayback) => void;
 }) {
   const matchedDefault = devices.find((device) =>
     matchesSavedDevice(device.id, settings.defaultDeviceId),
@@ -392,7 +543,7 @@ function SettingsView({
         <div>
           <p className="eyebrow">Preferences</p>
           <h1>Settings</h1>
-          <p className="sub">Appearance, startup, and the speaker NestCast prefers.</p>
+          <p className="sub">Appearance, startup, local playback, and the device NestCast prefers.</p>
         </div>
       </header>
 
@@ -424,7 +575,7 @@ function SettingsView({
         <div className="setting">
           <div>
             <strong>Audio quality</strong>
-            <span>Preset for when streaming becomes available.</span>
+            <span>AirPlay audio currently uses the system mix at 44.1 kHz.</span>
           </div>
           <div className="choice is-disabled" role="radiogroup" aria-label="Audio quality, coming soon" aria-disabled="true">
             <button
@@ -448,8 +599,16 @@ function SettingsView({
 
         <div className="setting">
           <div>
-            <strong>Default speaker</strong>
-            <span>Chosen from the speakers NestCast has seen.</span>
+            <strong>Local playback</strong>
+            <span>Keep this PC audible, or mute it while audio streams to a speaker.</span>
+          </div>
+          <LocalPlaybackPicker value={settings.localPlayback} onChange={onLocalPlayback} />
+        </div>
+
+        <div className="setting">
+          <div>
+            <strong>Default device</strong>
+            <span>Chosen from the speakers and TVs NestCast has seen.</span>
           </div>
           <select
             value={matchedDefault?.id ?? settings.defaultDeviceId ?? ""}
@@ -457,7 +616,7 @@ function SettingsView({
           >
             <option value="">None selected</option>
             {settings.defaultDeviceId && !knownDefault && (
-              <option value={settings.defaultDeviceId}>Saved speaker</option>
+              <option value={settings.defaultDeviceId}>Saved device</option>
             )}
             {devices.map((device) => (
               <option
@@ -466,7 +625,7 @@ function SettingsView({
                 disabled={!device.online && !matchesSavedDevice(device.id, settings.defaultDeviceId)}
               >
                 {device.name}
-                {` · ${protocolLabel(device.protocol)}`}
+                {` · ${device.kind}`}
                 {device.online ? "" : " (offline)"}
               </option>
             ))}
@@ -497,6 +656,36 @@ function Switch({
     >
       <span />
     </button>
+  );
+}
+
+function LocalPlaybackPicker({
+  value,
+  onChange,
+}: {
+  value: LocalPlayback;
+  onChange: (value: LocalPlayback) => void;
+}) {
+  const options: { id: LocalPlayback; label: string }[] = [
+    { id: "both", label: "This PC and speaker" },
+    { id: "speaker", label: "Speaker only" },
+  ];
+
+  return (
+    <div className="segmented" role="radiogroup" aria-label="Local playback">
+      {options.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          role="radio"
+          aria-checked={value === option.id}
+          className={value === option.id ? "segmented-item is-active" : "segmented-item"}
+          onClick={() => onChange(option.id)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -551,6 +740,16 @@ function SpeakerIcon() {
   );
 }
 
+function TvIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3.5" y="5.5" width="17" height="11" rx="2" />
+      <path d="M8 19h8" />
+      <path d="M12 16.5V19" />
+    </svg>
+  );
+}
+
 function GearIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -579,6 +778,61 @@ function PlayIcon() {
       <path d="M9 7.5v9l8-4.5-8-4.5z" />
     </svg>
   );
+}
+
+function StopIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M8 8h8v8H8z" />
+    </svg>
+  );
+}
+
+function playbackLabel(
+  playback: PlaybackStatus,
+  featured: CastDevice | null,
+  localPlayback: LocalPlayback,
+) {
+  if (playback.state === "streaming") {
+    const target = featured ? featured.name : "the speaker";
+    const action = featured?.role === "display" ? "Mirroring to" : "Streaming to";
+    return localPlayback === "speaker"
+      ? `${action} ${target}. This PC is muted.`
+      : `${action} ${target}. This PC is still playing.`;
+  }
+  if (playback.state === "pairing") {
+    return playback.needsPin
+      ? "Enter the PIN shown on the Apple TV."
+      : featured
+        ? `Connecting to ${featured.name}.`
+        : "Connecting.";
+  }
+  if (playback.state === "error") {
+    return playback.error ?? "Playback stopped.";
+  }
+  if (!featured) return "Choose a speaker or TV.";
+  if (!featured.online) return `${featured.name} is offline.`;
+  if (featured.role === "display" && featured.protocol === "airplay") {
+    return `${featured.name} is ready. Mirror shows this computer's screen on the TV.`;
+  }
+  if (featured.role === "display") return `${featured.name} is a ${featured.kind}. Cast video is not available yet.`;
+  if (featured.protocol !== "airplay") return `${featured.name} is a ${featured.kind}. Cast audio is not available yet.`;
+  return `${featured.name} is ready. Play sends this computer's audio.`;
+}
+
+function isAudioDevice(device: CastDevice) {
+  return device.role !== "display";
+}
+
+function deviceSuggestion(device: CastDevice) {
+  if (!device.online) return "This device is offline.";
+  if (device.role === "display") {
+    return device.protocol === "airplay"
+      ? `Mirror this computer's screen to ${device.name}.`
+      : "Cast video is coming. NestCast can already find this display.";
+  }
+  if (device.protocol === "airplay") return "Play this computer's audio here.";
+  return "Cast audio is coming. NestCast can already find this speaker.";
 }
 
 function matchesSavedDevice(deviceId: string, savedId: string | null) {
