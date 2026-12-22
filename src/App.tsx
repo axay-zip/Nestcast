@@ -361,10 +361,13 @@ function SpeakersView({
   onLocalPlayback: (value: LocalPlayback) => void;
 }) {
   const saved = devices.find((device) => matchesSavedDevice(device.id, defaultDeviceId)) ?? null;
-  const featured = saved ?? devices.find((device) => device.online) ?? null;
+  const busy = playback.state === "pairing" || playback.state === "streaming";
+  // While a session runs, show the device it is using, not the one selected for next time.
+  const featured = busy
+    ? devices.find((device) => device.id === playback.deviceId) ?? null
+    : saved ?? devices.find((device) => device.online) ?? null;
   const online = devices.filter((device) => device.online).length;
   const offline = devices.length - online;
-  const busy = playback.state === "pairing" || playback.state === "streaming";
   const audioTarget = featured ? isAudioDevice(featured) : false;
   const canPlay = Boolean(featured?.online && featured.protocol === "airplay" && !busy);
   const showLocalPlayback = Boolean(featured?.online && featured.protocol === "airplay");
@@ -398,12 +401,14 @@ function SpeakersView({
 
       <div className="stage">
         <div className="stage-copy">
-          <p className="eyebrow">{saved && !saved.online ? "Saved device offline" : featured ? featured.kind : "Searching"}</p>
-          <h2>{featured ? featured.name : "No device selected"}</h2>
+          <p className="eyebrow">{!busy && saved && !saved.online ? "Saved device offline" : featured ? featured.kind : busy ? "In use" : "Searching"}</p>
+          <h2>{featured ? featured.name : busy ? "Unlisted device" : "No device selected"}</h2>
           <p className="sub">
             {featured
               ? `${protocolLabel(featured.protocol)} · ${featured.model ?? featured.kind} · ${featured.ip || "address pending"}`
-              : "Speakers and TVs on the same Wi-Fi show up here."}
+              : busy
+                ? "The device in use is no longer in the list."
+                : "Speakers and TVs on the same Wi-Fi show up here."}
           </p>
           {featured && <p className="suggestion">{deviceSuggestion(featured)}</p>}
           <div className="stream-note"><span className={busy ? "status-dot is-live" : "status-dot"} /> {playbackLabel(playback, featured, localPlayback)}</div>
