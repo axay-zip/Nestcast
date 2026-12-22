@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::discovery::CastDevice;
 
@@ -51,13 +51,19 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
     let mut child = command
         .spawn()
         .map_err(|err| format!("Could not start screen mirroring: {err}"))?;
+    let _guard = match HelperGuard::attach(&child) {
+        Ok(guard) => guard,
+        Err(err) => {
+            stop_child(&mut child);
+            return Err(err);
+        }
+    };
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| "Screen mirroring could not open the helper input.".to_string())?;
-    let output = merge_output(&mut child);
-    let started = Instant::now();
-    let mut recent = String::new();
+    let chunks = merge_output(&mut child);
+    let mut output = HelperOutput::default();
     let mut streaming = false;
 
     loop {
@@ -66,14 +72,11 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
             return Ok(());
         }
 
-        while let Ok(chunk) = output.try_recv() {
-            recent.push_str(&chunk);
-            if recent.len() > 4000 {
-                recent = recent[recent.len() - 3000..].to_string();
-            }
+        while let Ok(chunk) = chunks.try_recv() {
+            output.push(&chunk);
         }
 
-        if asks_for_pin(&recent) {
+        if asks_for_pin(&output.recent) {
             (control.on_pairing)(true);
             let pin = match (control.wait_for_pin)() {
                 Ok(pin) => pin,
@@ -84,7 +87,7 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
             };
             writeln!(stdin, "{pin}").map_err(|_| "Could not send the PIN to screen mirroring.".to_string())?;
             let _ = stdin.flush();
-            recent.clear();
+            output.recent.clear();
             (control.on_pairing)(false);
         }
 
@@ -93,7 +96,7 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
                 if control.stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                return Err(mirror_error(&device.name, status.code(), &recent));
+                return Err(mirror_error(&device.name, status.code(), &output.recent));
             }
             Ok(None) => {}
             Err(err) => {
@@ -102,12 +105,87 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
             }
         }
 
-        if !streaming && started.elapsed() >= Duration::from_millis(2500) {
+        if output.ready && !streaming {
             streaming = true;
             (control.on_streaming)();
         }
 
         thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// Text the helper has printed recently, and whether it has reported a live mirror.
+#[derive(Default)]
+struct HelperOutput {
+    recent: String,
+    ready: bool,
+}
+
+impl HelperOutput {
+    fn push(&mut self, chunk: &str) {
+        self.recent.push_str(chunk);
+        // Printed by doubletake 0.7.0 once the receiver has accepted the mirror session.
+        self.ready |= self.recent.contains("mirror session ready");
+        if self.recent.len() > 4000 {
+            let mut start = self.recent.len() - 3000;
+            while !self.recent.is_char_boundary(start) {
+                start += 1;
+            }
+            self.recent.drain(..start);
+        }
+    }
+}
+
+/// Ends the helper when dropped. Windows also closes the job, and so ends the helper,
+/// if NestCast exits or crashes without dropping it.
+#[cfg(windows)]
+struct HelperGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl HelperGuard {
+    fn attach(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        let failed = |err| format!("Screen mirroring could not be tied to NestCast: {err}");
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            let guard = Self(CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(failed)?);
+            SetInformationJobObject(
+                guard.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+            .map_err(failed)?;
+            AssignProcessToJobObject(guard.0, HANDLE(child.as_raw_handle())).map_err(failed)?;
+            Ok(guard)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HelperGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HelperGuard;
+
+#[cfg(not(windows))]
+impl HelperGuard {
+    fn attach(_child: &Child) -> Result<Self, String> {
+        Ok(Self)
     }
 }
 
@@ -225,7 +303,84 @@ fn hide_window(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{asks_for_pin, mirror_target};
+    use super::{asks_for_pin, mirror_target, HelperGuard, HelperOutput};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn not_ready_until_the_helper_reports_a_session() {
+        let mut output = HelperOutput::default();
+        output.push("pairing complete\nscreen capture started at 1920x1080 using h264\n");
+        assert!(output.recent.contains("pairing complete"));
+        assert!(!output.ready);
+    }
+
+    #[test]
+    fn ready_when_the_report_is_split_across_reads() {
+        let mut output = HelperOutput::default();
+        output.push("2026/12/23 10:00:00 mirror sess");
+        output.push("ion ready (data port: 7100)\n");
+        assert!(output.ready);
+    }
+
+    #[test]
+    fn long_non_ascii_output_is_trimmed_safely() {
+        let mut output = HelperOutput::default();
+        output.push(&format!("{}x", "\u{e9}".repeat(2001)));
+        assert!(output.recent.ends_with('x'));
+        assert!(output.recent.len() <= 3000);
+    }
+
+    #[cfg(windows)]
+    fn long_running() -> Command {
+        let mut command = Command::new("ping");
+        command.args(["-n", "20", "127.0.0.1"]);
+        command
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_the_guard_ends_the_helper() {
+        let mut child = long_running().stdout(Stdio::null()).spawn().expect("ping");
+        let guard = HelperGuard::attach(&child).expect("guard");
+        assert!(child.try_wait().expect("running").is_none());
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while !ended && Instant::now() < deadline {
+            ended = child.try_wait().expect("status").is_some();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        assert!(ended);
+    }
+
+    /// Run by `helper_ends_when_nestcast_crashes` in its own process.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn crash_with_a_running_helper() {
+        if std::env::var_os("NESTCAST_TEST_CRASH").is_none() {
+            return;
+        }
+        let child = long_running().spawn().expect("ping");
+        let _guard = HelperGuard::attach(&child).expect("guard");
+        std::process::abort();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_ends_when_nestcast_crashes() {
+        let started = Instant::now();
+        // The helper inherits this pipe, so output() returns only once it has ended too.
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "mirror::tests::crash_with_a_running_helper", "--ignored", "--nocapture"])
+            .env("NESTCAST_TEST_CRASH", "1")
+            .output()
+            .expect("crashing process");
+        assert!(!output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn detects_pin_prompts() {

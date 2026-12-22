@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -106,15 +106,7 @@ impl Playback {
     }
 
     pub fn stop_playback(&self, app: &AppHandle) -> PlaybackStatus {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(tx) = self
-            .pin_tx
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            let _ = tx.send(String::new());
-        }
+        self.signal_stop();
         if let Some(worker) = self
             .worker
             .lock()
@@ -126,6 +118,35 @@ impl Playback {
         crate::local_audio::restore();
         self.set_status(app, PlaybackStatus::idle());
         self.status()
+    }
+
+    /// Ends playback while NestCast is closing, without waiting longer than `limit`.
+    pub fn shutdown(&self, limit: Duration) {
+        self.signal_stop();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(worker) = worker {
+            let deadline = Instant::now() + limit;
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        crate::local_audio::restore();
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(tx) = self
+            .pin_tx
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            let _ = tx.send(String::new());
+        }
     }
 
     pub fn apply_local_playback(&self, app: &AppHandle) -> Result<(), String> {
@@ -401,8 +422,38 @@ pub fn mark_streaming(app: &AppHandle, device_id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_start;
+    use super::{validate_start, Playback};
     use crate::discovery::CastDevice;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shutdown_waits_for_the_session_to_end() {
+        let playback = Playback::new();
+        let ended = Arc::new(AtomicBool::new(false));
+        let (stop, done) = (playback.stop.clone(), ended.clone());
+        *playback.worker.lock().unwrap() = Some(std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            done.store(true, Ordering::SeqCst);
+        }));
+        playback.shutdown(Duration::from_secs(5));
+        assert!(ended.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shutdown_gives_up_on_a_stuck_session() {
+        let playback = Playback::new();
+        *playback.worker.lock().unwrap() =
+            Some(std::thread::spawn(|| std::thread::sleep(Duration::from_secs(8))));
+        let started = Instant::now();
+        playback.shutdown(Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 
     fn device(protocol: &str, online: bool) -> CastDevice {
         CastDevice {
