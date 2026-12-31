@@ -102,6 +102,9 @@ pub fn run() {
             playback_status
         ])
         .setup(|app| {
+            if let Ok(dir) = settings::config_dir(app.handle()) {
+                local_audio::recover(&dir);
+            }
             discovery::start(app.handle());
             app.manage(Playback::new());
             setup_tray(app.handle())?;
@@ -133,9 +136,11 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while running NestCast")
-        .run(|_app, event| {
+        .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                crate::local_audio::restore();
+                if let Some(playback) = app.try_state::<Playback>() {
+                    playback.shutdown(std::time::Duration::from_secs(3));
+                }
             }
         });
 }
@@ -162,7 +167,6 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
             "open" => show_main(app),
             "quit" => {
-                crate::local_audio::restore();
                 app.exit(0);
             }
             _ => {}

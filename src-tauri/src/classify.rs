@@ -110,9 +110,9 @@ mod tests {
 
     #[test]
     fn classifies_homepod_and_apple_tv() {
-        let office = classify("airplay", Some("AudioAccessory6,1"), "Office");
-        assert_eq!(office.role, "audio");
-        assert_eq!(office.kind, "HomePod");
+        let speaker = classify("airplay", Some("AudioAccessory6,1"), "ExampleSpeaker");
+        assert_eq!(speaker.role, "audio");
+        assert_eq!(speaker.kind, "HomePod");
         let tv = classify("airplay", Some("AppleTV11,1"), "ExampleTV");
         assert_eq!(tv.role, "display");
         assert_eq!(tv.kind, "Apple TV");
@@ -141,8 +141,8 @@ mod tests {
         assert!(super::is_computer(None, "Travel Laptop", "laptop.local"));
         assert!(!super::is_computer(
             Some("AudioAccessory6,1"),
-            "Office",
-            "Office.local"
+            "ExampleSpeaker",
+            "ExampleSpeaker.local"
         ));
         assert!(!super::is_computer(
             Some("AppleTV11,1"),
