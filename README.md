@@ -47,7 +47,7 @@ Get-FileHash -Algorithm SHA256 "tools\doubletake\doubletake-v0.7.0-windows-x86_6
 Expand-Archive -Force -Path "tools\doubletake\doubletake-v0.7.0-windows-x86_64.zip" -DestinationPath "tools\doubletake"
 ```
 
-The SHA-256 hash must be `3d0e239117eac30b69c08020fb90c7e27530e390ca01f90a4b51e19040745cff`. NestCast looks for `tools\doubletake\doubletake.exe`, then `doubletake.exe` beside the app, then `PATH`. `NESTCAST_DOUBLETAKE` can point at another copy.
+The SHA-256 hash must be `3d0e239117eac30b69c08020fb90c7e27530e390ca01f90a4b51e19040745cff`. NestCast looks for `doubletake.exe` beside the app, then `tools\doubletake\doubletake.exe` beside the app, then `PATH`. Development builds also use the repository's `tools\doubletake` folder. `NESTCAST_DOUBLETAKE` can point at another copy.
 
 ## How to run
 
