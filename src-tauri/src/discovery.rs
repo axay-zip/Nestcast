@@ -87,8 +87,14 @@ impl Discovery {
         {
             return;
         }
+        let started = std::time::Instant::now();
         let found = crate::unicast::scan();
         self.probing.store(false, Ordering::SeqCst);
+        log::debug!(
+            "Unicast scan finished in {}ms (found={})",
+            started.elapsed().as_millis(),
+            found.len()
+        );
         if found.is_empty() {
             return;
         }
@@ -98,6 +104,17 @@ impl Discovery {
                 if device_is_computer(&device) {
                     map.remove(&device.fullname);
                     continue;
+                }
+                let previous = map.get(&device.fullname);
+                if previous.is_none_or(|prev| !prev.online || prev.ip != device.ip || prev.port != device.port) {
+                    log::info!(
+                        "Device resolved (unicast): name={:?} id={} ip={} port={} model={:?}",
+                        device.name,
+                        device.id,
+                        device.ip,
+                        device.port,
+                        device.model
+                    );
                 }
                 map.insert(device.fullname.clone(), device);
             }
@@ -151,10 +168,12 @@ pub fn start(app: &AppHandle) {
         1,
     ) {
         Ok(daemon) => {
+            log::info!("mDNS discovery started");
             set_status(&status, true, None);
             Some(daemon)
         }
         Err(err) => {
+            log::error!("Speaker discovery failed to start: {err}");
             eprintln!("Speaker discovery failed to start: {err}");
             set_status(&status, false, Some(err));
             None
@@ -170,8 +189,15 @@ pub fn start(app: &AppHandle) {
 
     let handle = app.clone();
     std::thread::spawn(move || loop {
-        if let Some(discovery) = handle.try_state::<Discovery>() {
-            discovery.probe_unicast(&handle);
+        let streaming = handle
+            .try_state::<crate::stream::Playback>()
+            .is_some_and(|playback| {
+                matches!(playback.status().state.as_str(), "pairing" | "streaming")
+            });
+        if !streaming {
+            if let Some(discovery) = handle.try_state::<Discovery>() {
+                discovery.probe_unicast(&handle);
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(20));
     });
@@ -229,6 +255,18 @@ fn spawn_listener(
                         if device_is_computer(&device) {
                             map.remove(&fullname);
                         } else {
+                            if previous.as_ref().is_none_or(|prev| {
+                                !prev.online || prev.ip != device.ip || prev.port != device.port
+                            }) {
+                                log::info!(
+                                    "Device resolved (mdns): name={:?} id={} ip={} port={} model={:?}",
+                                    device.name,
+                                    device.id,
+                                    device.ip,
+                                    device.port,
+                                    device.model
+                                );
+                            }
                             map.insert(fullname, device);
                         }
                         true
@@ -236,6 +274,13 @@ fn spawn_listener(
                     ServiceEvent::ServiceRemoved(_service_type, fullname) => {
                         let mut map = devices.lock().unwrap_or_else(|err| err.into_inner());
                         if let Some(device) = map.get_mut(&fullname) {
+                            if device.online {
+                                log::info!(
+                                    "Device went offline (mdns): name={:?} id={}",
+                                    device.name,
+                                    device.id
+                                );
+                            }
                             device.online = false;
                             device.last_seen_ms = now_ms();
                             true

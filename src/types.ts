@@ -27,13 +27,33 @@ export type PlaybackStatus = {
   state: "idle" | "pairing" | "streaming" | "error";
   deviceId: string | null;
   error: string | null;
+  detail?: string | null;
   needsPin: boolean;
+};
+
+export type PlaybackMetrics = {
+  elapsedSec: number;
+  rttMs: number | null;
+  retransmits: number;
+  underruns: number;
+  quality: "good" | "fair" | "unstable";
+  audioLevel: number;
+  supportsVolume: boolean;
+};
+
+export type ActivityEntry = {
+  id: number;
+  timestamp: string;
+  level: string;
+  message: string;
+  detail: string | null;
 };
 
 export const idlePlayback: PlaybackStatus = {
   state: "idle",
   deviceId: null,
   error: null,
+  detail: null,
   needsPin: false,
 };
 

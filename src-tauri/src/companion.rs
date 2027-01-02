@@ -16,13 +16,18 @@ pub fn pair(
     wait_for_pin: &dyn Fn() -> Result<String, String>,
 ) -> Result<HapCredentials, String> {
     let port = companion_port(ip).ok_or_else(|| {
+        log::warn!("Companion mDNS port lookup found nothing for {ip}");
         "This Apple TV did not advertise Companion pairing on the local network.".to_string()
     })?;
+    log::info!("Companion pairing connecting to {ip}:{port}");
     let mut stream = TcpStream::connect_timeout(
         &SocketAddr::from((ip, port)),
         Duration::from_secs(4),
     )
-    .map_err(|_| "Could not open Companion pairing to the Apple TV.".to_string())?;
+    .map_err(|err| {
+        log::warn!("Companion TCP connect to {ip}:{port} failed: kind={:?} os={:?} msg={err}", err.kind(), err.raw_os_error());
+        "Could not open Companion pairing to the Apple TV.".to_string()
+    })?;
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .map_err(|err| err.to_string())?;
@@ -104,14 +109,20 @@ fn write_frame(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> Result<(), S
     stream
         .write_all(&header)
         .and_then(|_| stream.write_all(payload))
-        .map_err(|_| "Companion pairing connection closed.".to_string())
+        .map_err(|err| {
+            log::warn!("Companion frame write failed: kind={:?} os={:?} msg={err}", err.kind(), err.raw_os_error());
+            "Companion pairing connection closed.".to_string()
+        })
 }
 
 fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     let mut header = [0u8; 4];
     stream
         .read_exact(&mut header)
-        .map_err(|_| "The Apple TV closed Companion pairing.".to_string())?;
+        .map_err(|err| {
+            log::warn!("Companion header read failed: kind={:?} os={:?} msg={err}", err.kind(), err.raw_os_error());
+            "The Apple TV closed Companion pairing.".to_string()
+        })?;
     let len = ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
     if len > 64 * 1024 {
         return Err("The Apple TV sent an oversized Companion reply.".into());
@@ -119,7 +130,10 @@ fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     let mut payload = vec![0u8; len];
     stream
         .read_exact(&mut payload)
-        .map_err(|_| "The Apple TV closed Companion pairing.".to_string())?;
+        .map_err(|err| {
+            log::warn!("Companion payload read failed (expected {len} bytes): kind={:?} os={:?} msg={err}", err.kind(), err.raw_os_error());
+            "The Apple TV closed Companion pairing.".to_string()
+        })?;
     Ok(payload)
 }
 
@@ -250,6 +264,7 @@ fn read_name(packet: &[u8], offset: &mut usize) -> Option<String> {
 
 fn pair_error(err: cidermill_airplay::AirPlayError) -> String {
     let text = err.to_string();
+    log::warn!("Companion pair step error: kind={:?} msg={text}", err.kind());
     if text.to_ascii_lowercase().contains("pin") {
         "The PIN was not accepted.".into()
     } else {
@@ -379,6 +394,9 @@ fn unpack_at(data: &[u8], objects: &mut Vec<Opack>) -> Result<(Opack, usize), St
                     items.push(item);
                     offset += used;
                 }
+                if offset >= data.len() {
+                    return Err("Companion reply list was not terminated.".into());
+                }
                 offset += 1;
             } else {
                 for _ in 0..count {
@@ -406,6 +424,9 @@ fn unpack_at(data: &[u8], objects: &mut Vec<Opack>) -> Result<(Opack, usize), St
             if count == 0x0F {
                 while offset < data.len() && data[offset] != 0x03 {
                     read_pair(&mut offset, &mut map, objects)?;
+                }
+                if offset >= data.len() {
+                    return Err("Companion reply dict was not terminated.".into());
                 }
                 offset += 1;
             } else {

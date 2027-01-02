@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -7,11 +7,26 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::airplay::{self, SessionControl};
+use crate::airplay::{self, SessionControl, StreamMetrics};
 use crate::capture::Capture;
 use crate::credentials;
 use crate::discovery::{CastDevice, Discovery};
+use crate::logging;
 use crate::settings;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackMetrics {
+    pub elapsed_sec: u64,
+    pub rtt_ms: Option<u64>,
+    pub retransmits: u64,
+    pub underruns: u64,
+    pub quality: String,
+    pub audio_level: f32,
+    pub supports_volume: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +34,7 @@ pub struct PlaybackStatus {
     pub state: String,
     pub device_id: Option<String>,
     pub error: Option<String>,
+    pub detail: Option<String>,
     pub needs_pin: bool,
 }
 
@@ -28,6 +44,7 @@ impl PlaybackStatus {
             state: "idle".into(),
             device_id: None,
             error: None,
+            detail: None,
             needs_pin: false,
         }
     }
@@ -35,7 +52,9 @@ impl PlaybackStatus {
 
 pub struct Playback {
     status: Mutex<PlaybackStatus>,
-    stop: Arc<AtomicBool>,
+    stop: Mutex<Option<Arc<AtomicBool>>>,
+    volume_percent: Arc<AtomicU32>,
+    volume_seq: Arc<AtomicU64>,
     pin_tx: Mutex<Option<Sender<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -44,10 +63,24 @@ impl Playback {
     pub fn new() -> Self {
         Self {
             status: Mutex::new(PlaybackStatus::idle()),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Mutex::new(None),
+            volume_percent: Arc::new(AtomicU32::new(80.0f32.to_bits())),
+            volume_seq: Arc::new(AtomicU64::new(0)),
             pin_tx: Mutex::new(None),
             worker: Mutex::new(None),
         }
+    }
+
+    pub fn set_volume(&self, percent: f64) -> f64 {
+        let clamped = (percent as f32).clamp(0.0, 100.0);
+        self.volume_percent
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.volume_seq.fetch_add(1, Ordering::Relaxed);
+        f64::from(clamped)
+    }
+
+    pub fn get_volume(&self) -> f64 {
+        f64::from(f32::from_bits(self.volume_percent.load(Ordering::Relaxed)))
     }
 
     pub fn status(&self) -> PlaybackStatus {
@@ -69,30 +102,36 @@ impl Playback {
         let device = lookup_device(app, device_id)?;
         validate_start(Some(&device))?;
 
-        self.stop.store(false, Ordering::SeqCst);
+        // Give each session its own stop flag so a slow exiting worker can never be un-stopped.
+        let session_stop = Arc::new(AtomicBool::new(false));
+        *self.stop.lock().unwrap_or_else(|err| err.into_inner()) = Some(session_stop.clone());
         self.set_status(
             app,
             PlaybackStatus {
                 state: "pairing".into(),
                 device_id: Some(device.id.clone()),
                 error: None,
+                detail: None,
                 needs_pin: false,
             },
         );
-        if let Err(err) = self.apply_local_playback(app) {
-            crate::local_audio::restore();
-            self.set_status(app, PlaybackStatus::idle());
-            return Err(err);
-        }
+        logging::record_activity(
+            app,
+            "info",
+            format!("Connecting to {}…", device.name),
+            Some(format!("{} · {}:{}", device.kind, device.ip, device.port)),
+        );
 
         let (pin_tx, pin_rx) = mpsc::channel();
         *self.pin_tx.lock().unwrap_or_else(|err| err.into_inner()) = Some(pin_tx);
 
         let handle = app.clone();
-        let stop = self.stop.clone();
+        let stop = session_stop;
+        let volume_percent = self.volume_percent.clone();
+        let volume_seq = self.volume_seq.clone();
         let worker = match thread::Builder::new()
             .name("nestcast-stream".into())
-            .spawn(move || run_session(handle, device, stop, pin_rx))
+            .spawn(move || run_session(handle, device, stop, pin_rx, volume_percent, volume_seq))
         {
             Ok(worker) => worker,
             Err(err) => {
@@ -106,6 +145,7 @@ impl Playback {
     }
 
     pub fn stop_playback(&self, app: &AppHandle) -> PlaybackStatus {
+        log::info!("Stop playback requested by user");
         self.signal_stop();
         if let Some(worker) = self
             .worker
@@ -117,6 +157,7 @@ impl Playback {
         }
         crate::local_audio::restore();
         self.set_status(app, PlaybackStatus::idle());
+        logging::record_activity(app, "info", "Playback stopped", None);
         self.status()
     }
 
@@ -138,7 +179,14 @@ impl Playback {
     }
 
     fn signal_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        if let Some(flag) = self
+            .stop
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(tx) = self
             .pin_tx
             .lock()
@@ -153,7 +201,8 @@ impl Playback {
         let speaker_only = settings::load(app)
             .map(|settings| settings.local_playback == "speaker")
             .unwrap_or(false);
-        let streaming = matches!(self.status().state.as_str(), "pairing" | "streaming");
+        // Only mute this PC once playback is actually streaming (not while pairing / waiting for PIN).
+        let streaming = self.status().state == "streaming";
         crate::local_audio::set_speaker_only(speaker_only && streaming)
     }
 
@@ -193,7 +242,8 @@ impl Playback {
 
     fn set_status(&self, app: &AppHandle, status: PlaybackStatus) {
         *self.status.lock().unwrap_or_else(|err| err.into_inner()) = status.clone();
-        let _ = app.emit("playback-status", status);
+        let _ = app.emit("playback-status", status.clone());
+        crate::update_tray_tooltip(app, &status);
     }
 }
 
@@ -240,8 +290,11 @@ fn run_session(
     device: CastDevice,
     stop: Arc<AtomicBool>,
     pin_rx: Receiver<String>,
+    volume_percent: Arc<AtomicU32>,
+    volume_seq: Arc<AtomicU64>,
 ) {
-    let publish = |state: &str, error: Option<String>, needs_pin: bool| {
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let publish = |state: &str, error: Option<String>, detail: Option<String>, needs_pin: bool| {
         if let Some(playback) = app.try_state::<Playback>() {
             playback.set_status(
                 &app,
@@ -249,6 +302,7 @@ fn run_session(
                     state: state.into(),
                     device_id: Some(device.id.clone()),
                     error,
+                    detail,
                     needs_pin,
                 },
             );
@@ -258,15 +312,17 @@ fn run_session(
     let display = crate::classify::is_display(&device.protocol, device.model.as_deref(), &device.name)
         || device.role == "display";
     if display {
-        run_mirror_session(app, device, stop, pin_rx);
+        run_mirror_session(session_id, app, device, stop, pin_rx);
         return;
     }
 
     let capture = match Capture::start() {
         Ok(capture) => capture,
         Err(err) => {
+            log::error!("[s{session_id}] Capture failed to start: {err}");
+            logging::record_activity(&app, "error", "Audio capture failed to start", Some(err.clone()));
             crate::local_audio::restore();
-            publish("error", Some(err), false);
+            publish("error", Some(err.clone()), Some(err), false);
             return;
         }
     };
@@ -274,43 +330,74 @@ fn run_session(
     let credentials_dir = match settings::config_dir(&app) {
         Ok(dir) => credentials::credentials_dir(&dir),
         Err(err) => {
+            log::error!("[s{session_id}] Config dir unavailable: {err}");
             capture.stop();
             crate::local_audio::restore();
-            publish("error", Some(err), false);
+            publish("error", Some(err.clone()), Some(err), false);
             return;
         }
     };
 
     let wait_for_pin = || {
-        publish("pairing", None, true);
+        log::info!("[s{session_id}] Waiting for pairing PIN from user");
+        logging::record_activity(&app, "info", format!("Waiting for PIN on {}", device.name), None);
+        publish("pairing", None, None, true);
         match pin_rx.recv_timeout(Duration::from_secs(120)) {
             Ok(pin) if pin.is_empty() => Err("Pairing was cancelled.".into()),
             Ok(pin) => {
-                publish("pairing", None, false);
+                log::info!("[s{session_id}] Pairing PIN received from user");
+                publish("pairing", None, None, false);
                 Ok(pin)
             }
             Err(_) => Err("Timed out waiting for the PIN.".into()),
         }
     };
     let on_pairing = |needs_pin: bool| {
-        publish("pairing", None, needs_pin);
+        publish("pairing", None, None, needs_pin);
     };
     let device_id = device.id.clone();
+    let device_name = device.name.clone();
     let stream_app = app.clone();
     let on_streaming = || {
-        mark_streaming(&stream_app, &device_id);
+        mark_streaming(&stream_app, &device_id, &device_name, false);
+    };
+    let metrics_app = app.clone();
+    let on_metrics = |metrics: StreamMetrics| {
+        let quality = match (metrics.rtt_ms, metrics.underruns) {
+            (_, u) if u > 20 => "unstable",
+            (Some(rtt), _) if rtt > 200 => "unstable",
+            (Some(rtt), _) if rtt > 80 => "fair",
+            _ => "good",
+        };
+        let _ = metrics_app.emit(
+            "playback-metrics",
+            PlaybackMetrics {
+                elapsed_sec: metrics.elapsed_sec,
+                rtt_ms: metrics.rtt_ms,
+                retransmits: metrics.retransmits,
+                underruns: metrics.underruns,
+                quality: quality.into(),
+                audio_level: metrics.audio_level,
+                supports_volume: true,
+            },
+        );
     };
 
-    publish("pairing", None, false);
+    publish("pairing", None, None, false);
     let result = airplay::stream_device(
         &device,
         &capture.queue,
         SessionControl {
+            session_id,
             stop: &stop,
             wait_for_pin: &wait_for_pin,
             credentials_dir: &credentials_dir,
+            health: Some(&capture.health),
+            volume_percent: Some(&volume_percent),
+            volume_seq: Some(&volume_seq),
             on_pairing: &on_pairing,
             on_streaming: &on_streaming,
+            on_metrics: &on_metrics,
         },
     );
 
@@ -318,30 +405,34 @@ fn run_session(
     capture.stop();
     crate::local_audio::restore();
     if stopped {
-        publish("idle", None, false);
+        publish("idle", None, None, false);
         return;
     }
     match result {
         Ok(()) => {
-            // Streaming started; mark that once packets flow. If we returned Ok without stop,
-            // the session ended on its own.
+            log::warn!("[s{session_id}] Audio session returned Ok without stop request");
             if let Some(playback) = app.try_state::<Playback>() {
                 if playback.status().state != "error" {
-                    publish("idle", None, false);
+                    publish("idle", None, None, false);
                 }
             }
         }
-        Err(err) => publish("error", Some(err), false),
+        Err(err) => {
+            log::error!("[s{session_id}] Audio session error: {} ({})", err.user, err.detail);
+            logging::record_activity(&app, "error", err.user.clone(), Some(err.detail.clone()));
+            publish("error", Some(err.user), Some(err.detail), false);
+        }
     }
 }
 
 fn run_mirror_session(
+    session_id: u64,
     app: AppHandle,
     device: CastDevice,
     stop: Arc<AtomicBool>,
     pin_rx: Receiver<String>,
 ) {
-    let publish = |state: &str, error: Option<String>, needs_pin: bool| {
+    let publish = |state: &str, error: Option<String>, detail: Option<String>, needs_pin: bool| {
         if let Some(playback) = app.try_state::<Playback>() {
             playback.set_status(
                 &app,
@@ -349,6 +440,7 @@ fn run_mirror_session(
                     state: state.into(),
                     device_id: Some(device.id.clone()),
                     error,
+                    detail,
                     needs_pin,
                 },
             );
@@ -357,35 +449,40 @@ fn run_mirror_session(
     let credentials_path = match settings::config_dir(&app) {
         Ok(dir) => dir.join("doubletake-credentials.json"),
         Err(err) => {
+            log::error!("[s{session_id}] Config dir unavailable for mirroring: {err}");
             crate::local_audio::restore();
-            publish("error", Some(err), false);
+            publish("error", Some(err.clone()), Some(err), false);
             return;
         }
     };
     let wait_for_pin = || {
-        publish("pairing", None, true);
+        log::info!("[s{session_id}] Mirror waiting for pairing PIN from user");
+        publish("pairing", None, None, true);
         match pin_rx.recv_timeout(Duration::from_secs(120)) {
             Ok(pin) if pin.is_empty() => Err("Pairing was cancelled.".into()),
             Ok(pin) => {
-                publish("pairing", None, false);
+                log::info!("[s{session_id}] Mirror pairing PIN received from user");
+                publish("pairing", None, None, false);
                 Ok(pin)
             }
             Err(_) => Err("Timed out waiting for the PIN.".into()),
         }
     };
     let on_pairing = |needs_pin: bool| {
-        publish("pairing", None, needs_pin);
+        publish("pairing", None, None, needs_pin);
     };
     let device_id = device.id.clone();
+    let device_name = device.name.clone();
     let stream_app = app.clone();
     let on_streaming = || {
-        mark_streaming(&stream_app, &device_id);
+        mark_streaming(&stream_app, &device_id, &device_name, true);
     };
 
-    publish("pairing", None, false);
+    publish("pairing", None, None, false);
     let result = crate::mirror::mirror_device(
         &device,
         crate::mirror::MirrorControl {
+            session_id,
             stop: &stop,
             wait_for_pin: &wait_for_pin,
             credentials_path: &credentials_path,
@@ -397,16 +494,20 @@ fn run_mirror_session(
     let stopped = stop.load(Ordering::SeqCst);
     crate::local_audio::restore();
     if stopped {
-        publish("idle", None, false);
+        publish("idle", None, None, false);
         return;
     }
     match result {
-        Ok(()) => publish("idle", None, false),
-        Err(err) => publish("error", Some(err), false),
+        Ok(()) => publish("idle", None, None, false),
+        Err(err) => {
+            log::error!("[s{session_id}] Mirror session error: {err}");
+            logging::record_activity(&app, "error", err.clone(), Some(err.clone()));
+            publish("error", Some(err.clone()), Some(err), false);
+        }
     }
 }
 
-pub fn mark_streaming(app: &AppHandle, device_id: &str) {
+pub fn mark_streaming(app: &AppHandle, device_id: &str, device_name: &str, is_mirror: bool) {
     if let Some(playback) = app.try_state::<Playback>() {
         playback.set_status(
             app,
@@ -414,9 +515,15 @@ pub fn mark_streaming(app: &AppHandle, device_id: &str) {
                 state: "streaming".into(),
                 device_id: Some(device_id.into()),
                 error: None,
+                detail: None,
                 needs_pin: false,
             },
         );
+        if let Err(err) = playback.apply_local_playback(app) {
+            log::warn!("Could not apply local playback mode on stream start: {err}");
+        }
+        let action = if is_mirror { "Mirroring to" } else { "Streaming to" };
+        logging::record_activity(app, "info", format!("{action} {device_name}"), None);
     }
 }
 
@@ -432,7 +539,9 @@ mod tests {
     fn shutdown_waits_for_the_session_to_end() {
         let playback = Playback::new();
         let ended = Arc::new(AtomicBool::new(false));
-        let (stop, done) = (playback.stop.clone(), ended.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        *playback.stop.lock().unwrap() = Some(stop.clone());
+        let done = ended.clone();
         *playback.worker.lock().unwrap() = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
