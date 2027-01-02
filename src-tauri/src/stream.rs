@@ -39,7 +39,7 @@ pub struct PlaybackStatus {
 }
 
 impl PlaybackStatus {
-    fn idle() -> Self {
+    pub fn idle() -> Self {
         Self {
             state: "idle".into(),
             device_id: None,
@@ -405,7 +405,7 @@ fn run_session(
     capture.stop();
     crate::local_audio::restore();
     if stopped {
-        publish("idle", None, None, false);
+        // stop_playback() publishes idle after joining this worker.
         return;
     }
     match result {
@@ -494,7 +494,7 @@ fn run_mirror_session(
     let stopped = stop.load(Ordering::SeqCst);
     crate::local_audio::restore();
     if stopped {
-        publish("idle", None, None, false);
+        // stop_playback() publishes idle after joining this worker.
         return;
     }
     match result {

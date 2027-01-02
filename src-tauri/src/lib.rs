@@ -65,8 +65,13 @@ fn start_playback(
 }
 
 #[tauri::command]
-fn stop_playback(app: tauri::AppHandle, playback: tauri::State<'_, Playback>) -> PlaybackStatus {
-    playback.stop_playback(&app)
+async fn stop_playback(app: tauri::AppHandle) -> PlaybackStatus {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<Playback>().stop_playback(&handle)
+    })
+    .await
+    .unwrap_or_else(|_| PlaybackStatus::idle())
 }
 
 #[tauri::command]
@@ -131,9 +136,6 @@ fn get_app_version() -> &'static str {
 }
 
 pub fn update_tray_tooltip(app: &tauri::AppHandle, status: &PlaybackStatus) {
-    let Some(tray) = app.tray_by_id("nestcast-tray") else {
-        return;
-    };
     let name = status.device_id.as_deref().and_then(|id| {
         app.try_state::<Discovery>()
             .and_then(|d| d.list().into_iter().find(|dev| dev.id == id).map(|dev| dev.name))
@@ -150,7 +152,13 @@ pub fn update_tray_tooltip(app: &tauri::AppHandle, status: &PlaybackStatus) {
         "error" => "NestCast — Playback stopped".to_string(),
         _ => "NestCast".to_string(),
     };
-    let _ = tray.set_tooltip(Some(text));
+    // Dispatch asynchronously so worker threads never deadlock with stop_playback()'s join() on the UI thread.
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = handle.tray_by_id("nestcast-tray") {
+            let _ = tray.set_tooltip(Some(text));
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
