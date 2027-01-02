@@ -2250,10 +2250,11 @@ dependencies = [
 
 [[package]]
 name = "nestcast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cidermill-airplay",
  "if-addrs 0.16.0",
+ "log",
  "mdns-sd",
  "serde",
  "serde_json",

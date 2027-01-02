@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -7,28 +7,52 @@ use std::time::Duration;
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const CHANNELS: usize = 2;
 pub const FRAMES_PER_PACKET: usize = 352;
-const QUEUE_MS: u32 = 200;
+const QUEUE_MS: u32 = 240;
 const MAX_SAMPLES: usize = (SAMPLE_RATE as usize) * CHANNELS * (QUEUE_MS as usize) / 1000;
+const PREBUFFER_TARGET_MS: u32 = 75;
+const PREBUFFER_SAMPLES: usize =
+    (SAMPLE_RATE as usize) * CHANNELS * (PREBUFFER_TARGET_MS as usize) / 1000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct QueueStats {
+    pub len: usize,
+    pub underruns: u64,
+    pub overruns: u64,
+}
 
 #[derive(Clone)]
 pub struct PcmQueue {
     inner: Arc<Mutex<VecDeque<i16>>>,
+    underruns: Arc<AtomicU64>,
+    overruns: Arc<AtomicU64>,
+    level_bits: Arc<AtomicU32>,
 }
 
 impl PcmQueue {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_SAMPLES))),
+            underruns: Arc::new(AtomicU64::new(0)),
+            overruns: Arc::new(AtomicU64::new(0)),
+            level_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
         }
     }
 
     pub fn push_samples(&self, samples: &[i16]) {
         let mut queue = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        for sample in samples {
-            if queue.len() >= MAX_SAMPLES {
-                queue.pop_front();
+        let mut dropped = 0u64;
+        // Push and drop in stereo frame pairs so L/R channels can never swap.
+        for frame in samples.chunks_exact(CHANNELS) {
+            if queue.len() + CHANNELS > MAX_SAMPLES {
+                let _ = queue.pop_front();
+                let _ = queue.pop_front();
+                dropped += CHANNELS as u64;
             }
-            queue.push_back(*sample);
+            queue.push_back(frame[0]);
+            queue.push_back(frame[1]);
+        }
+        if dropped > 0 {
+            self.overruns.fetch_add(dropped, Ordering::Relaxed);
         }
     }
 
@@ -36,10 +60,38 @@ impl PcmQueue {
         let needed = FRAMES_PER_PACKET * CHANNELS;
         let mut queue = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut packet = Vec::with_capacity(needed);
+        let mut missing = 0u64;
+        let mut sum_sq = 0.0f64;
         for _ in 0..needed {
-            packet.push(i32::from(queue.pop_front().unwrap_or(0)));
+            match queue.pop_front() {
+                Some(sample) => {
+                    let norm = f64::from(sample) / 32768.0;
+                    sum_sq += norm * norm;
+                    packet.push(i32::from(sample));
+                }
+                None => {
+                    packet.push(0);
+                    missing += 1;
+                }
+            }
         }
+        drop(queue);
+        if missing > 0 {
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        let rms = (sum_sq / needed as f64).sqrt().min(1.0) as f32;
+        let prev = f32::from_bits(self.level_bits.load(Ordering::Relaxed));
+        let smoothed = if rms > prev {
+            prev * 0.45 + rms * 0.55
+        } else {
+            prev * 0.80 + rms * 0.20
+        };
+        self.level_bits.store(smoothed.to_bits(), Ordering::Relaxed);
         packet
+    }
+
+    pub fn audio_level(&self) -> f32 {
+        f32::from_bits(self.level_bits.load(Ordering::Relaxed))
     }
 
     pub fn clear(&self) {
@@ -47,6 +99,32 @@ impl PcmQueue {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clear();
+        self.level_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Trims stale handshake audio while keeping a small pre-buffer (~75ms) to prevent startup underruns.
+    pub fn trim_for_stream(&self) {
+        let mut queue = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        while queue.len() > PREBUFFER_SAMPLES {
+            let _ = queue.pop_front();
+            let _ = queue.pop_front();
+        }
+        drop(queue);
+        self.underruns.store(0, Ordering::Relaxed);
+        self.overruns.store(0, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> QueueStats {
+        let len = self
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len();
+        QueueStats {
+            len,
+            underruns: self.underruns.load(Ordering::Relaxed),
+            overruns: self.overruns.load(Ordering::Relaxed),
+        }
     }
 
     #[cfg(test)]
@@ -58,25 +136,56 @@ impl PcmQueue {
     }
 }
 
+#[derive(Clone)]
+pub struct CaptureHealth {
+    alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl CaptureHealth {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+}
+
 pub struct Capture {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     pub queue: PcmQueue,
+    pub health: CaptureHealth,
 }
 
 impl Capture {
     pub fn start() -> Result<Self, String> {
         let queue = PcmQueue::new();
         let stop = Arc::new(AtomicBool::new(false));
+        let health = CaptureHealth {
+            alive: Arc::new(AtomicBool::new(true)),
+            last_error: Arc::new(Mutex::new(None)),
+        };
         let thread_queue = queue.clone();
         let thread_stop = stop.clone();
+        let thread_health = health.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("nestcast-capture".into())
             .spawn(move || {
                 if let Err(err) = capture_loop(thread_queue, thread_stop, ready_tx) {
-                    eprintln!("Audio capture stopped: {err}");
+                    log::error!("Audio capture stopped with error: {err}");
+                    if let Ok(mut last) = thread_health.last_error.lock() {
+                        *last = Some(err);
+                    }
+                } else {
+                    log::info!("Audio capture loop exited cleanly");
                 }
+                thread_health.alive.store(false, Ordering::Relaxed);
             })
             .map_err(|err| err.to_string())?;
 
@@ -85,13 +194,16 @@ impl Capture {
                 stop,
                 worker: Some(worker),
                 queue,
+                health,
             }),
             Ok(Err(err)) => {
+                log::error!("Audio capture failed to initialize: {err}");
                 stop.store(true, Ordering::SeqCst);
                 let _ = worker.join();
                 Err(err)
             }
             Err(_) => {
+                log::error!("Audio capture timed out during initialization");
                 stop.store(true, Ordering::SeqCst);
                 let _ = worker.join();
                 Err("Windows audio capture did not start.".into())
@@ -117,22 +229,31 @@ impl Drop for Capture {
     }
 }
 
-pub fn convert_to_stereo_44100(
-    input: &[f32],
-    input_rate: u32,
-    input_channels: usize,
-) -> Vec<i16> {
-    if input.is_empty() || input_rate == 0 || input_channels == 0 {
-        return Vec::new();
-    }
-    let frames = input.len() / input_channels;
-    if frames == 0 {
-        return Vec::new();
+/// Stateful linear resampler that carries fractional phase and last frame across WASAPI chunks.
+pub struct Resampler {
+    phase: f64,
+    prev: Option<(f32, f32)>,
+}
+
+impl Resampler {
+    pub fn new() -> Self {
+        Self {
+            phase: 0.0,
+            prev: None,
+        }
     }
 
-    let stereo: Vec<(f32, f32)> = (0..frames)
-        .map(|frame| {
-            let base = frame * input_channels;
+    pub fn process(&mut self, input: &[f32], input_rate: u32, input_channels: usize) -> Vec<i16> {
+        if input.is_empty() || input_rate == 0 || input_channels == 0 {
+            return Vec::new();
+        }
+        let frames = input.len() / input_channels;
+        if frames == 0 {
+            return Vec::new();
+        }
+
+        let sample_at = |idx: usize| -> (f32, f32) {
+            let base = idx * input_channels;
             let left = input[base];
             let right = if input_channels > 1 {
                 input[base + 1]
@@ -140,31 +261,52 @@ pub fn convert_to_stereo_44100(
                 left
             };
             (left, right)
-        })
-        .collect();
-
-    let out_frames = if input_rate == SAMPLE_RATE {
-        frames
-    } else {
-        ((frames as u64) * u64::from(SAMPLE_RATE) / u64::from(input_rate)) as usize
-    };
-
-    let mut out = Vec::with_capacity(out_frames * CHANNELS);
-    for index in 0..out_frames {
-        let src = if input_rate == SAMPLE_RATE {
-            index as f32
-        } else {
-            index as f32 * input_rate as f32 / SAMPLE_RATE as f32
         };
-        let left_index = src.floor() as usize;
-        let right_index = (left_index + 1).min(frames - 1);
-        let frac = src - left_index as f32;
-        let (l0, r0) = stereo[left_index.min(frames - 1)];
-        let (l1, r1) = stereo[right_index];
-        out.push(to_i16(l0 + (l1 - l0) * frac));
-        out.push(to_i16(r0 + (r1 - r0) * frac));
+
+        if input_rate == SAMPLE_RATE {
+            let mut out = Vec::with_capacity(frames * CHANNELS);
+            for frame in 0..frames {
+                let (l, r) = sample_at(frame);
+                out.push(to_i16(l));
+                out.push(to_i16(r));
+            }
+            self.prev = Some(sample_at(frames - 1));
+            self.phase = 0.0;
+            return out;
+        }
+
+        let step = f64::from(input_rate) / f64::from(SAMPLE_RATE);
+        let prev = self.prev.unwrap_or_else(|| sample_at(0));
+        // Virtual timeline: index 0 is `prev`, indices 1..=frames are current chunk.
+        let mut out = Vec::with_capacity(((frames as f64 / step) as usize + 2) * CHANNELS);
+        let mut pos = self.phase;
+        let last = frames as f64;
+
+        while pos <= last {
+            let idx0 = pos.floor() as usize;
+            let frac = (pos - idx0 as f64) as f32;
+            let (l0, r0) = if idx0 == 0 { prev } else { sample_at(idx0 - 1) };
+            let idx1 = (idx0 + 1).min(frames);
+            let (l1, r1) = if idx1 == 0 { prev } else { sample_at(idx1 - 1) };
+            out.push(to_i16(l0 + (l1 - l0) * frac));
+            out.push(to_i16(r0 + (r1 - r0) * frac));
+            pos += step;
+        }
+
+        self.phase = (pos - last).max(0.0);
+        self.prev = Some(sample_at(frames - 1));
+        out
     }
-    out
+}
+
+#[cfg(test)]
+pub fn convert_to_stereo_44100(
+    input: &[f32],
+    input_rate: u32,
+    input_channels: usize,
+) -> Vec<i16> {
+    let mut resampler = Resampler::new();
+    resampler.process(input, input_rate, input_channels)
 }
 
 fn to_i16(sample: f32) -> i16 {
@@ -193,7 +335,7 @@ fn capture_loop(
 
 #[cfg(windows)]
 mod windows_capture {
-    use super::{convert_to_stereo_44100, PcmQueue};
+    use super::{PcmQueue, Resampler};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use windows::Win32::Media::Audio::{
@@ -257,6 +399,24 @@ mod windows_capture {
                 .map_err(|err| format!("Windows audio format could not be read: {err}"))?
         };
         let format = unsafe { read_format(mix) };
+        log::info!(
+            "WASAPI loopback mix format: rate={}Hz, channels={}, bits={}, float={}",
+            format.sample_rate,
+            format.channels,
+            format.bits,
+            format.float
+        );
+        if !((format.float && format.bits == 32)
+            || format.bits == 16
+            || format.bits == 24
+            || (format.bits == 32 && !format.float))
+        {
+            log::warn!(
+                "WASAPI mix format ({} bits, float={}) is not decoded; silence will be captured",
+                format.bits,
+                format.float
+            );
+        }
         let init = unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -281,6 +441,7 @@ mod windows_capture {
                 .map_err(|err| format!("Windows audio capture could not start: {err}"))?;
         }
         let _ = ready.send(Ok(()));
+        let mut resampler = Resampler::new();
 
         while !stop.load(Ordering::SeqCst) {
             let packet = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
@@ -303,7 +464,7 @@ mod windows_capture {
                     unsafe { decode_frames(data, frames as usize, &format) }
                 };
                 let converted =
-                    convert_to_stereo_44100(&samples, format.sample_rate, format.channels);
+                    resampler.process(&samples, format.sample_rate, format.channels);
                 queue.push_samples(&converted);
             }
             unsafe {
@@ -358,6 +519,17 @@ mod windows_capture {
             samples.extend(pcm.iter().map(|sample| f32::from(*sample) / 32768.0));
             return samples;
         }
+        if format.bits == 24 && !format.float {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data, frames * format.channels * 3) };
+            for chunk in bytes.chunks_exact(3) {
+                let raw = ((chunk[2] as i8 as i32) << 16)
+                    | ((chunk[1] as i32) << 8)
+                    | (chunk[0] as i32);
+                samples.push(raw as f32 / 8_388_608.0);
+            }
+            return samples;
+        }
         if format.bits == 32 && !format.float {
             let pcm =
                 unsafe { std::slice::from_raw_parts(data as *const i32, frames * format.channels) };
@@ -401,5 +573,20 @@ mod tests {
         let packet = queue.pull_packet();
         assert_eq!(packet.len(), FRAMES_PER_PACKET * CHANNELS);
         assert_eq!(packet[0], 8);
+    }
+
+    #[test]
+    fn stateful_resampler_preserves_phase_across_chunks() {
+        // 100 chunks of 480 stereo frames (1.0s at 48kHz) should yield ~44100 stereo frames continuously.
+        let mut resampler = super::Resampler::new();
+        let chunk = vec![0.25f32; 480 * 2];
+        let mut total_samples = 0usize;
+        for _ in 0..100 {
+            let out = resampler.process(&chunk, 48_000, 2);
+            assert_eq!(out.len() % CHANNELS, 0);
+            total_samples += out.len();
+        }
+        let total_frames = total_samples / CHANNELS;
+        assert!((44_095..=44_105).contains(&total_frames), "got {total_frames} frames");
     }
 }

@@ -5,6 +5,7 @@ mod companion;
 mod credentials;
 mod discovery;
 mod local_audio;
+mod logging;
 mod mirror;
 mod settings;
 mod stream;
@@ -16,6 +17,7 @@ use stream::{Playback, PlaybackStatus};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_window_state::StateFlags;
 
 #[tauri::command]
@@ -63,8 +65,13 @@ fn start_playback(
 }
 
 #[tauri::command]
-fn stop_playback(app: tauri::AppHandle, playback: tauri::State<'_, Playback>) -> PlaybackStatus {
-    playback.stop_playback(&app)
+async fn stop_playback(app: tauri::AppHandle) -> PlaybackStatus {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<Playback>().stop_playback(&handle)
+    })
+    .await
+    .unwrap_or_else(|_| PlaybackStatus::idle())
 }
 
 #[tauri::command]
@@ -78,6 +85,80 @@ fn submit_airplay_pin(
 #[tauri::command]
 fn playback_status(playback: tauri::State<'_, Playback>) -> PlaybackStatus {
     playback.status()
+}
+
+#[tauri::command]
+fn open_logs_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let config_dir = settings::config_dir(&app)?;
+    let dir = logging::logs_dir(&config_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("Could not create logs folder: {err}"))?;
+    let path_str = dir.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(&path_str, None::<&str>)
+        .map_err(|err| format!("Could not open logs folder: {err}"))?;
+    Ok(path_str)
+}
+
+#[tauri::command]
+fn get_activity_log() -> Vec<logging::ActivityEntry> {
+    logging::list_activity()
+}
+
+#[tauri::command]
+fn clear_activity_log() {
+    logging::clear_activity();
+}
+
+#[tauri::command]
+fn set_playback_volume(playback: tauri::State<'_, Playback>, volume: f64) -> f64 {
+    playback.set_volume(volume)
+}
+
+#[tauri::command]
+fn get_playback_volume(playback: tauri::State<'_, Playback>) -> f64 {
+    playback.get_volume()
+}
+
+#[tauri::command]
+fn forget_pairing(app: tauri::AppHandle, device_id: String) -> Result<(), String> {
+    let config_dir = settings::config_dir(&app)?;
+    let dir = credentials::credentials_dir(&config_dir);
+    credentials::remove(&dir, &device_id)?;
+    log::info!("Cleared saved pairing for device_id={device_id}");
+    logging::record_activity(&app, "info", format!("Forgot saved pairing for {device_id}"), None);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+pub fn update_tray_tooltip(app: &tauri::AppHandle, status: &PlaybackStatus) {
+    let name = status.device_id.as_deref().and_then(|id| {
+        app.try_state::<Discovery>()
+            .and_then(|d| d.list().into_iter().find(|dev| dev.id == id).map(|dev| dev.name))
+    });
+    let text = match status.state.as_str() {
+        "streaming" => match name {
+            Some(name) => format!("NestCast — Streaming to {name}"),
+            None => "NestCast — Streaming".to_string(),
+        },
+        "pairing" => match name {
+            Some(name) => format!("NestCast — Connecting to {name}"),
+            None => "NestCast — Connecting".to_string(),
+        },
+        "error" => "NestCast — Playback stopped".to_string(),
+        _ => "NestCast".to_string(),
+    };
+    // Dispatch asynchronously so worker threads never deadlock with stop_playback()'s join() on the UI thread.
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = handle.tray_by_id("nestcast-tray") {
+            let _ = tray.set_tooltip(Some(text));
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -99,10 +180,30 @@ pub fn run() {
             start_playback,
             stop_playback,
             submit_airplay_pin,
-            playback_status
+            playback_status,
+            open_logs_dir,
+            get_activity_log,
+            clear_activity_log,
+            set_playback_volume,
+            get_playback_volume,
+            forget_pairing,
+            get_app_version
         ])
         .setup(|app| {
             if let Ok(dir) = settings::config_dir(app.handle()) {
+                match logging::init(&dir) {
+                    Ok(logs_dir) => {
+                        log::info!(
+                            "NestCast {} starting (os={}, arch={}, config={}, logs={})",
+                            env!("CARGO_PKG_VERSION"),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            dir.display(),
+                            logs_dir.display()
+                        );
+                    }
+                    Err(err) => eprintln!("Logging unavailable: {err}"),
+                }
                 local_audio::recover(&dir);
             }
             discovery::start(app.handle());
@@ -138,6 +239,7 @@ pub fn run() {
         .expect("error while running NestCast")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                log::info!("NestCast exiting");
                 if let Some(playback) = app.try_state::<Playback>() {
                     playback.shutdown(std::time::Duration::from_secs(3));
                 }

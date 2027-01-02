@@ -52,9 +52,11 @@ impl LocalMute {
         let (endpoint, previous_mute) = default_endpoint()?;
         let marker = MuteMarker::create(path, &endpoint, previous_mute)?;
         if let Err(err) = set_endpoint_mute(&endpoint, true) {
+            log::warn!("Local mute engage failed on endpoint={endpoint}: {err}");
             marker.clear();
             return Err(err);
         }
+        log::info!("Local mute engaged on endpoint={endpoint} (previous_mute={previous_mute})");
         Ok(Self {
             endpoint,
             previous_mute,
@@ -64,7 +66,19 @@ impl LocalMute {
 
     fn release(self) -> Result<(), String> {
         // On failure the marker stays on disk, so the next start tries again.
-        set_endpoint_mute(&self.endpoint, self.previous_mute)?;
+        if let Err(err) = set_endpoint_mute(&self.endpoint, self.previous_mute) {
+            log::error!(
+                "Local mute restore failed on endpoint={} (target={}): {err}",
+                self.endpoint,
+                self.previous_mute
+            );
+            return Err(err);
+        }
+        log::info!(
+            "Local mute restored on endpoint={} (previous_mute={})",
+            self.endpoint,
+            self.previous_mute
+        );
         self.marker.clear();
         Ok(())
     }
@@ -124,8 +138,27 @@ fn recover_from(path: &Path, unmute: impl FnOnce(&str) -> Result<(), String>) {
         Err(_) => return,
     }
     if let Ok(muted) = serde_json::from_str::<MutedOutput>(&raw) {
-        if !muted.previous_mute && unmute(&muted.endpoint).is_err() {
-            return;
+        if !muted.previous_mute {
+            match unmute(&muted.endpoint) {
+                Ok(()) => {
+                    log::info!(
+                        "Recovered stale mute marker: unmuted endpoint={}",
+                        muted.endpoint
+                    );
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Failed to recover stale mute marker on endpoint={}: {err}",
+                        muted.endpoint
+                    );
+                    return;
+                }
+            }
+        } else {
+            log::info!(
+                "Cleared stale mute marker (user had already muted endpoint={})",
+                muted.endpoint
+            );
         }
     }
     let _ = fs::remove_file(path);

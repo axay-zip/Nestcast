@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::discovery::CastDevice;
 
 pub struct MirrorControl<'a> {
+    pub session_id: u64,
     pub stop: &'a AtomicBool,
     pub wait_for_pin: &'a dyn Fn() -> Result<String, String>,
     pub credentials_path: &'a Path,
@@ -21,6 +22,7 @@ pub struct MirrorControl<'a> {
 }
 
 pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<(), String> {
+    let sid = control.session_id;
     let helper = find_helper()?;
     let target = mirror_target(&device.ip)?;
     if let Some(parent) = control.credentials_path.parent() {
@@ -28,6 +30,13 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
     }
 
     let port = if device.port == 0 { 7000 } else { device.port };
+    log::info!(
+        "[s{sid}] Mirror session start: name={:?} id={} model={:?} target={target}:{port} helper={}",
+        device.name,
+        device.id,
+        device.model,
+        helper.display()
+    );
     let mut command = Command::new(&helper);
     command
         .arg("-target")
@@ -51,7 +60,11 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
 
     let mut child = command
         .spawn()
-        .map_err(|err| format!("Could not start screen mirroring: {err}"))?;
+        .map_err(|err| {
+            log::error!("[s{sid}] Failed to spawn doubletake: {err}");
+            format!("Could not start screen mirroring: {err}")
+        })?;
+    log::info!("[s{sid}] doubletake started (pid={})", child.id());
     let _guard = match HelperGuard::attach(&child) {
         Ok(guard) => guard,
         Err(err) => {
@@ -66,41 +79,65 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
     let chunks = merge_output(&mut child);
     let mut output = HelperOutput::default();
     let mut streaming = false;
+    let mut line_buf = String::new();
 
     loop {
         if control.stop.load(Ordering::SeqCst) {
+            log::info!("[s{sid}] Stop requested; terminating doubletake");
             stop_child(&mut child);
             return Ok(());
         }
 
         while let Ok(chunk) = chunks.try_recv() {
             output.push(&chunk);
+            line_buf.push_str(&chunk);
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_string();
+                line_buf.drain(..=pos);
+                if !line.is_empty() && !line.chars().all(|ch| ch.is_ascii_digit()) {
+                    log::debug!("[s{sid}] doubletake: {line}");
+                }
+            }
         }
 
         if asks_for_pin(&output.recent) {
+            log::info!("[s{sid}] doubletake requested pairing PIN");
             (control.on_pairing)(true);
             let pin = match (control.wait_for_pin)() {
                 Ok(pin) => pin,
                 Err(err) => {
+                    log::warn!("[s{sid}] Mirror PIN wait ended: {err}");
                     stop_child(&mut child);
                     return Err(err);
                 }
             };
-            writeln!(stdin, "{pin}").map_err(|_| "Could not send the PIN to screen mirroring.".to_string())?;
+            writeln!(stdin, "{pin}").map_err(|err| {
+                log::error!("[s{sid}] Could not write PIN to doubletake stdin: {err}");
+                "Could not send the PIN to screen mirroring.".to_string()
+            })?;
             let _ = stdin.flush();
+            log::info!("[s{sid}] Pairing PIN forwarded to doubletake");
             output.recent.clear();
             (control.on_pairing)(false);
         }
 
         match child.try_wait() {
             Ok(Some(status)) => {
+                let tail = line_buf.trim();
+                if !tail.is_empty() && !tail.chars().all(|ch| ch.is_ascii_digit()) {
+                    log::debug!("[s{sid}] doubletake: {tail}");
+                }
                 if control.stop.load(Ordering::SeqCst) {
+                    log::info!("[s{sid}] doubletake exited after stop (code={:?})", status.code());
                     return Ok(());
                 }
-                return Err(mirror_error(&device.name, status.code(), &output.recent));
+                let err = mirror_error(&device.name, status.code(), &output.recent);
+                log::error!("[s{sid}] doubletake exited unexpectedly: code={:?} msg={err}", status.code());
+                return Err(err);
             }
             Ok(None) => {}
             Err(err) => {
+                log::error!("[s{sid}] Failed checking doubletake status: {err}");
                 stop_child(&mut child);
                 return Err(format!("Screen mirroring stopped: {err}"));
             }
@@ -108,6 +145,7 @@ pub fn mirror_device(device: &CastDevice, control: MirrorControl<'_>) -> Result<
 
         if output.ready && !streaming {
             streaming = true;
+            log::info!("[s{sid}] doubletake reported mirror session ready");
             (control.on_streaming)();
         }
 
